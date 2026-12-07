@@ -31,7 +31,19 @@ export class InvoicesService {
     private readonly stock: StockCoreService,
   ) {}
 
-  async create(dto: CreateInvoiceDto) {
+  async create(dto: CreateInvoiceDto, idempotencyKey?: string) {
+    // Jika key sudah pernah digunakan, kembalikan invoice sebelumnya.
+    if (idempotencyKey) {
+      const existing = await this.prisma.invoiceOutlet.findUnique({
+        where: { idempotency_key: idempotencyKey },
+        include,
+      });
+
+      if (existing) {
+        return existing;
+      }
+    }
+
     const { details, ...header } = dto;
 
     if (!header.sales_kanvas_plan_id) {
@@ -178,6 +190,7 @@ export class InvoicesService {
         const invoice = await tx.invoiceOutlet.create({
           data: {
             ...header,
+            idempotency_key: idempotencyKey ?? null,
             top_days: isTop ? header.top_days : 0,
             due_date,
             invoice_no: nextDocNo(prefix, last?.invoice_no),
@@ -211,6 +224,19 @@ export class InvoicesService {
         });
       }, SERIALIZABLE);
     } catch (e) {
+      // Jika request bersamaan menggunakan key yang sama,
+      // ambil invoice yang berhasil tersimpan oleh request lainnya.
+      if (idempotencyKey) {
+        const existing = await this.prisma.invoiceOutlet.findUnique({
+          where: { idempotency_key: idempotencyKey },
+          include,
+        });
+
+        if (existing) {
+          return existing;
+        }
+      }
+
       this.handleError(e);
     }
   }

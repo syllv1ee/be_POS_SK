@@ -349,6 +349,7 @@ model BatchMutation {
 model InvoiceOutlet {
   id                   Int                    @id @default(autoincrement())
   invoice_no           String                 @unique @map("no_invoice")
+  idempotency_key      String?                @unique @map("idempotency_key")
   date                 DateTime               @map("tanggal") @db.Date
   outlet_id            Int                    @map("id_outlet")
   sales_kanvas_plan_id Int?                   @map("id_rencana_kanvas")
