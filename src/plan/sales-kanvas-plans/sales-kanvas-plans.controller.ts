@@ -1,7 +1,10 @@
+
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
+  Headers,
   Param,
   ParseIntPipe,
   Patch,
@@ -26,8 +29,18 @@ export class SalesKanvasPlansController {
 
   @Post()
   @RequirePermission('sales-kanvas-plan:write')
-  create(@Body() dto: CreateSalesKanvasPlanDto) {
-    return this.salesKanvasPlansService.create(dto);
+  create(
+    @Body() dto: CreateSalesKanvasPlanDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    if (
+      idempotencyKey !== undefined &&
+      !/^[\w-]{1,100}$/.test(idempotencyKey)
+    ) {
+      throw new BadRequestException('Idempotency-Key tidak valid');
+    }
+
+    return this.salesKanvasPlansService.create(dto, idempotencyKey);
   }
 
   @Get()

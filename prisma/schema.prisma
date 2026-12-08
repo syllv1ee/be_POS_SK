@@ -1,3 +1,4 @@
+
 generator client {
   provider = "prisma-client-js"
 }
@@ -180,6 +181,7 @@ model SalesKanvasPlan {
   return_date        DateTime?                      @map("tgl_pulang") @db.Date
   status             SalesKanvasPlanStatus          @default(DRAFT)
   cancelled_at       DateTime?                      @map("tgl_dibatalkan")
+  idempotency_key    String?                        @unique @map("idempotency_key")
   outlets            SalesKanvasPlanOutlet[]
   invoiceOutlets     InvoiceOutlet[]
   kasbonOperationals SalesKanvasKasbonOperational[]
@@ -392,7 +394,7 @@ model InvoiceReturn {
   details           InvoiceReturnDetail[]
   warehouse         Warehouse?            @relation(fields: [warehouse_id], references: [id])
   invoiceOutlet     InvoiceOutlet?        @relation(fields: [invoice_outlet_id], references: [id])
-  outlet            Outlet                @relation(fields: [outlet_id], references: [id])
+  outlet            Outlet                 @relation(fields: [outlet_id], references: [id])
 
   @@map("invoice_retur_produk")
 }

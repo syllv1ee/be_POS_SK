@@ -195,26 +195,41 @@ export class SalesKanvasPlansService {
   }
 
   /** Membuat Sales Kanvas Plan dengan status awal DRAFT. */
-  async create(dto: CreateSalesKanvasPlanDto) {
-    await this.validateRefs(dto);
-
-    this.assertDates(dto.departure_date, dto.return_date);
-
-    await this.assertEmployeeDepartureDateUnique({
-      employee_id: dto.employee_id,
-      departure: dto.departure_date,
-    });
-
-    await this.assertVehicleAvailable({
-      vehicle_id: dto.vehicle_id,
-      departure: dto.departure_date,
-      ret: dto.return_date,
-    });
-
-    const outletIds = dto.outlet_ids ?? [];
-    const planNo = `RKN-${Date.now()}`;
-
+  async create(
+    dto: CreateSalesKanvasPlanDto,
+    idempotencyKey?: string,
+  ) {
     try {
+      // Jika key sudah pernah digunakan, kembalikan plan yang sudah dibuat.
+      if (idempotencyKey) {
+        const existingPlan = await this.prisma.salesKanvasPlan.findUnique({
+          where: { idempotency_key: idempotencyKey },
+          include: PLAN_INCLUDE,
+        });
+
+        if (existingPlan) {
+          return existingPlan;
+        }
+      }
+
+      await this.validateRefs(dto);
+
+      this.assertDates(dto.departure_date, dto.return_date);
+
+      await this.assertEmployeeDepartureDateUnique({
+        employee_id: dto.employee_id,
+        departure: dto.departure_date,
+      });
+
+      await this.assertVehicleAvailable({
+        vehicle_id: dto.vehicle_id,
+        departure: dto.departure_date,
+        ret: dto.return_date,
+      });
+
+      const outletIds = dto.outlet_ids ?? [];
+      const planNo = `RKN-${Date.now()}`;
+
       return await this.prisma.$transaction(async (tx) => {
         const plan = await tx.salesKanvasPlan.create({
           data: {
@@ -225,6 +240,7 @@ export class SalesKanvasPlansService {
             departure_date: dto.departure_date,
             return_date: dto.return_date ?? null,
             status: 'DRAFT',
+            idempotency_key: idempotencyKey ?? null,
           },
         });
 
@@ -243,6 +259,18 @@ export class SalesKanvasPlansService {
         });
       });
     } catch (error) {
+      // Periksa ulang key untuk menangani request dengan key yang sama.
+      if (idempotencyKey) {
+        const existingPlan = await this.prisma.salesKanvasPlan.findUnique({
+          where: { idempotency_key: idempotencyKey },
+          include: PLAN_INCLUDE,
+        });
+
+        if (existingPlan) {
+          return existingPlan;
+        }
+      }
+
       this.handleUniqueConstraint(error);
     }
   }
