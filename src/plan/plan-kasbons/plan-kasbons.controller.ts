@@ -1,3 +1,4 @@
+
 import {
   Body,
   Controller,
@@ -7,6 +8,7 @@ import {
   Put,
   UseGuards,
 } from '@nestjs/common';
+
 import { JwtAuthGuard } from '../../auth/guards/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/guards/permission.guard';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
@@ -18,7 +20,10 @@ import { PlanKasbonsService } from './plan-kasbons.service';
 export class PlanKasbonsController {
   constructor(private readonly service: PlanKasbonsService) {}
 
-  /** SPV: buat bon barang + detail + kasbon operasional dalam satu transaction. */
+  /**
+   * Kompatibilitas Plan lama.
+   * Plan baru sudah otomatis membuat Kasbon saat Plan dibuat.
+   */
   @Post()
   @RequirePermission('kasbon-product:write')
   create(
@@ -28,6 +33,10 @@ export class PlanKasbonsController {
     return this.service.create(planId, dto);
   }
 
+  /**
+   * Mengubah Bon Barang dan Kasbon Operasional.
+   * Dapat digunakan selama Plan dan kedua Kasbon masih dapat diedit.
+   */
   @Put()
   @RequirePermission('kasbon-product:write')
   update(

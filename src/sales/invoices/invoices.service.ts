@@ -1,4 +1,3 @@
-
 import {
   BadRequestException,
   Injectable,
@@ -31,7 +30,19 @@ export class InvoicesService {
     private readonly stock: StockCoreService,
   ) {}
 
-  async create(dto: CreateInvoiceDto) {
+  async create(dto: CreateInvoiceDto, idempotencyKey?: string) {
+    // Jika key sudah pernah digunakan, kembalikan invoice sebelumnya.
+    if (idempotencyKey) {
+      const existing = await this.prisma.invoiceOutlet.findUnique({
+        where: { idempotency_key: idempotencyKey },
+        include,
+      });
+
+      if (existing) {
+        return existing;
+      }
+    }
+
     const { details, ...header } = dto;
 
     if (!header.sales_kanvas_plan_id) {
@@ -60,39 +71,61 @@ export class InvoicesService {
           );
         }
 
-        const outlet = await tx.outlet.findUniqueOrThrow({
+        // Ambil tipe harga dari outlet yang dipilih.
+        const outlet = await tx.outlet.findUnique({
           where: { id: header.outlet_id },
+          select: {
+            id: true,
+            price_type_id: true,
+            receivable_limit: true,
+          },
         });
 
-        // Harga: dari input, kalau kosong dari product-prices.
+        if (!outlet) {
+          throw new NotFoundException(
+            `Outlet ${header.outlet_id} tidak ditemukan`,
+          );
+        }
+
+        // Harga selalu diambil dari master harga produk
+        // berdasarkan tipe harga outlet.
+        // Frontend tidak diperbolehkan menentukan harga invoice.
+        const productIds = [
+          ...new Set(details.map((detail) => detail.product_id)),
+        ];
+
         const priceRows = await tx.productPrice.findMany({
           where: {
             price_type_id: outlet.price_type_id,
-            product_id: { in: details.map((d) => d.product_id) },
+            product_id: { in: productIds },
+          },
+          select: {
+            product_id: true,
+            price: true,
           },
         });
 
         const priceMap = new Map(
-          priceRows.map((p) => [p.product_id, p.price]),
+          priceRows.map((item) => [item.product_id, item.price]),
         );
 
         let total = new Prisma.Decimal(0);
 
-        const priced = details.map((d) => {
-          const price =
-            d.price !== undefined
-              ? new Prisma.Decimal(d.price)
-              : priceMap.get(d.product_id);
+        const priced = details.map((detail) => {
+          const price = priceMap.get(detail.product_id);
 
           if (price === undefined) {
             throw new BadRequestException(
-              `Harga produk ${d.product_id} untuk tipe harga outlet belum diatur`,
+              `Harga produk ${detail.product_id} untuk tipe harga outlet belum diatur`,
             );
           }
 
-          total = total.plus(price.mul(d.qty));
+          total = total.plus(price.mul(detail.qty));
 
-          return { ...d, price };
+          return {
+            ...detail,
+            price,
+          };
         });
 
         const isTop = header.payment_type === 'TOP';
@@ -134,29 +167,29 @@ export class InvoicesService {
           subtotal: Prisma.Decimal;
         }[] = [];
 
-        for (const d of priced) {
+        for (const detail of priced) {
           const parts = await this.stock.allocateFromSales(
             tx,
             planId,
-            d.product_id,
-            d.qty,
+            detail.product_id,
+            detail.qty,
           );
 
-          for (const p of parts) {
+          for (const part of parts) {
             await this.stock.subSales(
               tx,
               planId,
-              d.product_id,
-              p.batch,
-              p.qty,
+              detail.product_id,
+              part.batch,
+              part.qty,
             );
 
             lines.push({
-              product_id: d.product_id,
-              batch: p.batch,
-              qty: p.qty,
-              price: d.price,
-              subtotal: d.price.mul(p.qty),
+              product_id: detail.product_id,
+              batch: part.batch,
+              qty: part.qty,
+              price: detail.price,
+              subtotal: detail.price.mul(part.qty),
             });
           }
         }
@@ -178,6 +211,7 @@ export class InvoicesService {
         const invoice = await tx.invoiceOutlet.create({
           data: {
             ...header,
+            idempotency_key: idempotencyKey ?? null,
             top_days: isTop ? header.top_days : 0,
             due_date,
             invoice_no: nextDocNo(prefix, last?.invoice_no),
@@ -211,6 +245,19 @@ export class InvoicesService {
         });
       }, SERIALIZABLE);
     } catch (e) {
+      // Jika request bersamaan menggunakan key yang sama,
+      // ambil invoice yang berhasil tersimpan oleh request lainnya.
+      if (idempotencyKey) {
+        const existing = await this.prisma.invoiceOutlet.findUnique({
+          where: { idempotency_key: idempotencyKey },
+          include,
+        });
+
+        if (existing) {
+          return existing;
+        }
+      }
+
       this.handleError(e);
     }
   }
@@ -280,14 +327,14 @@ export class InvoicesService {
           }
 
           // Kembalikan stok ke stok_sales sesuai batch asal.
-          for (const d of invoice.details) {
-            if (d.batch) {
+          for (const detail of invoice.details) {
+            if (detail.batch) {
               await this.stock.restoreSales(
                 tx,
                 invoice.sales_kanvas_plan_id,
-                d.product_id,
-                d.batch,
-                d.qty,
+                detail.product_id,
+                detail.batch,
+                detail.qty,
               );
             }
           }

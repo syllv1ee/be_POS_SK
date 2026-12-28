@@ -12,26 +12,32 @@ import {
   createInvoicePaymentSchema,
 } from './dto/create-invoice-payment.dto';
 
+const SERIALIZABLE = {
+  isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+};
+
 @Injectable()
 export class InvoicePaymentsService {
   constructor(private readonly prisma: PrismaService) {}
 
   async create(dto: CreateInvoicePaymentDto) {
     try {
-      return await this.prisma.$transaction(async (tx) => {
-        const input = createInvoicePaymentSchema.parse(dto);
-        
-        const invoiceId = input.invoice_outlet_id;
-        const paymentDate = input.date;
-        const paymentAmount = new Prisma.Decimal(input.amount);
+      const input = createInvoicePaymentSchema.parse(dto);
 
+      return await this.prisma.$transaction(async (tx) => {
         const invoice = await tx.invoiceOutlet.findUnique({
-          where: { id: invoiceId },
+          where: { id: input.invoice_outlet_id },
         });
 
         if (!invoice) {
           throw new NotFoundException(
-            `Invoice ${invoiceId} tidak ditemukan`,
+            `Invoice ${input.invoice_outlet_id} tidak ditemukan`,
+          );
+        }
+
+        if (invoice.payment_type !== 'TOP') {
+          throw new BadRequestException(
+            'Pembayaran pelunasan hanya dapat dilakukan untuk invoice TOP',
           );
         }
 
@@ -40,11 +46,9 @@ export class InvoicePaymentsService {
           _sum: { amount: true },
         });
 
-        const totalPaid =
-          paid._sum.amount ?? new Prisma.Decimal(0);
-
+        const totalPaid = paid._sum.amount ?? new Prisma.Decimal(0);
         const remaining = invoice.total.minus(totalPaid);
-        const amount = new Prisma.Decimal(paymentAmount);
+        const amount = new Prisma.Decimal(input.amount);
 
         if (amount.lte(0)) {
           throw new BadRequestException(
@@ -52,32 +56,50 @@ export class InvoicePaymentsService {
           );
         }
 
+        if (remaining.lte(0)) {
+          throw new BadRequestException(
+            'Invoice ini sudah lunas',
+          );
+        }
+
         if (amount.gt(remaining)) {
           throw new BadRequestException(
-            `Pembayaran melebihi sisa piutang (sisa ${remaining.toString()})`,
+            `Pembayaran melebihi sisa piutang. Sisa piutang: ${remaining.toString()}`,
           );
         }
 
         const payment = await tx.invoicePayment.create({
           data: {
-            invoice_outlet_id: invoiceId,
-            date: paymentDate,
+            invoice_outlet_id: invoice.id,
+            date: input.date,
             amount,
           },
         });
+
+        const newRemaining = remaining.minus(amount);
 
         await tx.outletReceivableCard.create({
           data: {
             outlet_id: invoice.outlet_id,
             invoice_outlet_id: invoice.id,
             invoice_payment_id: payment.id,
-            date: paymentDate,
-            remaining: remaining.minus(amount),
+            date: input.date,
+            remaining: newRemaining,
           },
         });
 
-        return payment;
-      });
+        return {
+          ...payment,
+          invoice_outlet: {
+            id: invoice.id,
+            invoice_no: invoice.invoice_no,
+          },
+          total: invoice.total,
+          total_paid: totalPaid.plus(amount),
+          remaining: newRemaining,
+          is_paid_off: newRemaining.isZero(),
+        };
+      }, SERIALIZABLE);
     } catch (error) {
       this.handleError(error);
     }
@@ -94,6 +116,14 @@ export class InvoicePaymentsService {
           select: {
             id: true,
             invoice_no: true,
+            payment_type: true,
+            outlet: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+              },
+            },
           },
         },
       },
@@ -109,6 +139,14 @@ export class InvoicePaymentsService {
           select: {
             id: true,
             invoice_no: true,
+            payment_type: true,
+            outlet: {
+              select: {
+                id: true,
+                code: true,
+                name: true,
+              },
+            },
           },
         },
       },
@@ -157,7 +195,7 @@ export class InvoicePaymentsService {
         return tx.invoicePayment.delete({
           where: { id },
         });
-      });
+      }, SERIALIZABLE);
     } catch (error) {
       this.handleError(error, id);
     }
@@ -174,6 +212,11 @@ export class InvoicePaymentsService {
         case 'P2025':
           throw new NotFoundException(
             `Invoice payment ${id ?? ''} tidak ditemukan`,
+          );
+
+        case 'P2034':
+          throw new BadRequestException(
+            'Terjadi bentrok dengan transaksi lain. Silakan ulangi pembayaran.',
           );
       }
     }

@@ -1,8 +1,11 @@
+
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
   Get,
+  Headers,
   Param,
   ParseIntPipe,
   Post,
@@ -16,8 +19,18 @@ export class InvoicesController {
   constructor(private readonly invoicesService: InvoicesService) {}
 
   @Post()
-  create(@Body() dto: CreateInvoiceDto) {
-    return this.invoicesService.create(dto);
+  create(
+    @Body() dto: CreateInvoiceDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
+    if (
+      idempotencyKey !== undefined &&
+      !/^[\w-]{1,100}$/.test(idempotencyKey)
+    ) {
+      throw new BadRequestException('Idempotency-Key tidak valid');
+    }
+
+    return this.invoicesService.create(dto, idempotencyKey);
   }
 
   @Get()

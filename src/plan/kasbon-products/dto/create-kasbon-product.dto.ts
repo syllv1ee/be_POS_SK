@@ -1,3 +1,4 @@
+
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
 
@@ -5,7 +6,6 @@ const detailSchema = z
   .object({
     product_id: z.number().int().positive(),
     qty: z.number().int().positive(),
-    price: z.number().min(0).optional(),
   })
   .strict();
 

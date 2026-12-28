@@ -1,10 +1,11 @@
+
 import { z } from 'zod';
 import { createZodDto } from 'nestjs-zod';
 
-/** Batch tidak dikirim: dipilih otomatis oleh sistem (FEFO). */
 const detailSchema = z
   .object({
     product_id: z.number().int().positive(),
+    batch: z.string().trim().min(1, 'Batch wajib dipilih'),
     qty: z.number().int().positive(),
   })
   .strict();
@@ -16,7 +17,7 @@ export const createProductOutSchema = z
     /** GET /source-types?direction=OUT: Toko, Sales Counter, Sales Kanvas */
     source_type_id: z.number().int().positive(),
     sales_kanvas_plan_id: z.number().int().positive().optional(),
-    /** Wajib untuk Sales Kanvas: bon barang berstatus Draft milik plan */
+    /** Wajib untuk Sales Kanvas: kasbon barang berstatus ACC milik plan */
     sales_kanvas_kasbon_product_id: z.number().int().positive().optional(),
     description: z.string().optional(),
     details: z.array(detailSchema).min(1),

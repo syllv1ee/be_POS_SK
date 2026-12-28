@@ -1,3 +1,4 @@
+
 import {
   BadRequestException,
   ConflictException,
@@ -44,6 +45,7 @@ export class ProductOutsService {
     const today = new Date().toLocaleDateString('en-CA', {
       timeZone: 'Asia/Jakarta',
     });
+
     if (date.toISOString().slice(0, 10) > today) {
       throw new BadRequestException(
         'Tanggal transaksi tidak boleh melebihi hari ini',
@@ -52,7 +54,8 @@ export class ProductOutsService {
   }
 
   /**
-   * Gudang mengeluarkan barang. Stok langsung berkurang (FEFO otomatis).
+   * Gudang mengeluarkan barang berdasarkan batch yang dipilih.
+   * Stok langsung berkurang sesuai produk dan batch.
    * Untuk Sales Kanvas: stok_sales bertambah, kasbon produk -> ONLOADING
    * dan plan -> LOADING dalam transaction yang sama.
    */
@@ -66,6 +69,7 @@ export class ProductOutsService {
         header.source_type_id,
         'OUT',
       );
+
       const isKanvas = source.code === 'SALES_KANVAS';
 
       if (
@@ -79,12 +83,13 @@ export class ProductOutsService {
 
       return await this.prisma.$transaction(
         async (tx) => {
-          // Dicek di dalam transaction: dua gudang tidak bisa loading kasbon yang sama.
+          // Dicek di dalam transaction agar kasbon tidak di-loading dua kali.
           if (isKanvas) {
             await this.assertLoadingAllowed(tx, header, details);
           }
 
-          const allocations = await this.allocateFefo(
+          // Validasi stok berdasarkan produk dan batch yang dipilih.
+          const allocations = await this.allocateSelectedBatches(
             tx,
             header.warehouse_id,
             header.date,
@@ -146,10 +151,12 @@ export class ProductOutsService {
               });
             }
 
+            // Kasbon yang sudah ACC berubah menjadi ONLOADING.
             await tx.salesKanvasKasbonProduct.update({
               where: { id: header.sales_kanvas_kasbon_product_id! },
               data: { status: 'ONLOADING' },
             });
+
             await tx.salesKanvasPlan.update({
               where: { id: header.sales_kanvas_plan_id! },
               data: { status: 'LOADING' },
@@ -168,7 +175,13 @@ export class ProductOutsService {
     }
   }
 
-  /** Loading: plan Disetujui, kasbon produk milik plan itu dan masih Draft, qty tidak melebihi kasbon. */
+  /**
+   * Loading hanya diperbolehkan jika:
+   * - Plan berstatus DISETUJUI atau LOADING.
+   * - Kasbon Barang milik Plan tersebut.
+   * - Kasbon Barang sudah ACC.
+   * - Kuantitas Product Out tidak melebihi isi Kasbon.
+   */
   private async assertLoadingAllowed(
     tx: Prisma.TransactionClient,
     header: {
@@ -182,6 +195,7 @@ export class ProductOutsService {
         'Plan wajib diisi untuk sumber Sales Kanvas',
       );
     }
+
     if (!header.sales_kanvas_kasbon_product_id) {
       throw new BadRequestException(
         'Kasbon produk wajib dipilih untuk sumber Sales Kanvas',
@@ -191,7 +205,11 @@ export class ProductOutsService {
     const plan = await tx.salesKanvasPlan.findUnique({
       where: { id: header.sales_kanvas_plan_id },
     });
-    if (!plan) throw new NotFoundException('Plan tidak ditemukan');
+
+    if (!plan) {
+      throw new NotFoundException('Plan tidak ditemukan');
+    }
+
     if (!['DISETUJUI', 'LOADING'].includes(plan.status)) {
       throw new BadRequestException(
         'Product Out hanya dapat dibuat untuk plan yang sudah Disetujui',
@@ -202,30 +220,47 @@ export class ProductOutsService {
       where: { id: header.sales_kanvas_kasbon_product_id },
       include: { details: true },
     });
+
     if (!bon || bon.sales_kanvas_plan_id !== plan.id) {
-      throw new BadRequestException('Kasbon produk tidak sesuai dengan plan');
+      throw new BadRequestException(
+        'Kasbon produk tidak sesuai dengan plan',
+      );
     }
-    if (bon.status !== 'DRAFT') {
+
+    // Product Out hanya boleh menggunakan Kasbon yang sudah disetujui SPV.
+    if (bon.status !== 'ACC') {
       throw new BadRequestException(
         bon.status === 'ONLOADING'
           ? `Kasbon ${bon.kasbon_no} sudah di-loading`
-          : `Kasbon ${bon.kasbon_no} berstatus ${bon.status} dan tidak dapat di-loading`,
+          : bon.status === 'REVISI'
+            ? `Kasbon ${bon.kasbon_no} masih menunggu perbaikan`
+            : bon.status === 'DRAFT'
+              ? `Kasbon ${bon.kasbon_no} belum mendapat persetujuan`
+              : `Kasbon ${bon.kasbon_no} berstatus ${bon.status} dan tidak dapat di-loading`,
       );
     }
 
     // Barang yang dikeluarkan tidak boleh melebihi isi kasbon.
+    // Batas dihitung total per produk, meskipun batch berbeda.
     const limit = new Map(bon.details.map((d) => [d.product_id, d.qty]));
     const asked = new Map<number, number>();
+
     for (const d of details) {
-      asked.set(d.product_id, (asked.get(d.product_id) ?? 0) + d.qty);
+      asked.set(
+        d.product_id,
+        (asked.get(d.product_id) ?? 0) + d.qty,
+      );
     }
+
     for (const [productId, qty] of asked) {
       const max = limit.get(productId);
+
       if (max === undefined) {
         throw new BadRequestException(
           `Produk ${productId} tidak ada di kasbon ${bon.kasbon_no}`,
         );
       }
+
       if (qty > max) {
         throw new BadRequestException(
           `Produk ${productId} melebihi kasbon (maksimal ${max}, diminta ${qty})`,
@@ -235,24 +270,52 @@ export class ProductOutsService {
   }
 
   /**
-   * FEFO: ambil dari batch dengan kedaluwarsa terdekat. Tanggal sama: urut nomor batch.
-   * Batch yang sudah kedaluwarsa pada tanggal dokumen tidak dipakai.
+   * Memvalidasi stok berdasarkan produk dan batch yang dipilih.
+   *
+   * - Tidak memilih batch secara otomatis.
+   * - Batch harus tersedia di gudang yang dipilih.
+   * - Saldo dihitung dari mutasi IN dikurangi OUT.
+   * - Batch kedaluwarsa pada tanggal dokumen tidak dapat digunakan.
+   * - Detail produk dan batch yang sama digabungkan kuantitasnya.
    */
-  private async allocateFefo(
+  private async allocateSelectedBatches(
     tx: Prisma.TransactionClient,
     warehouseId: number,
     refDate: Date,
     details: CreateProductOutDto['details'],
   ): Promise<Allocation[]> {
-    const need = new Map<number, number>();
-    for (const d of details) {
-      need.set(d.product_id, (need.get(d.product_id) ?? 0) + d.qty);
+    const need = new Map<
+      string,
+      { product_id: number; batch: string; qty: number }
+    >();
+
+    for (const detail of details) {
+      const batch = detail.batch.trim();
+      const key = `${detail.product_id}|${batch}`;
+
+      const current = need.get(key);
+
+      if (current) {
+        current.qty += detail.qty;
+      } else {
+        need.set(key, {
+          product_id: detail.product_id,
+          batch,
+          qty: detail.qty,
+        });
+      }
     }
+
+    const requested = [...need.values()];
+
+    const productIds = [...new Set(requested.map((d) => d.product_id))];
+    const batchNumbers = [...new Set(requested.map((d) => d.batch))];
 
     const rows = await tx.batchMutation.findMany({
       where: {
         warehouse_id: warehouseId,
-        product_id: { in: [...need.keys()] },
+        product_id: { in: productIds },
+        batch: { in: batchNumbers },
       },
       select: {
         product_id: true,
@@ -267,62 +330,64 @@ export class ProductOutsService {
       string,
       { product_id: number; batch: string; expired: Date; balance: number }
     >();
-    for (const r of rows) {
-      const key = `${r.product_id}|${r.batch}`;
-      const cur = batches.get(key) ?? {
-        product_id: r.product_id,
-        batch: r.batch,
-        expired: r.expired_date,
+
+    for (const row of rows) {
+      const key = `${row.product_id}|${row.batch}`;
+
+      const current = batches.get(key) ?? {
+        product_id: row.product_id,
+        batch: row.batch,
+        expired: row.expired_date,
         balance: 0,
       };
-      cur.balance += r.direction === 'IN' ? r.qty : -r.qty;
-      batches.set(key, cur);
+
+      current.balance += row.direction === 'IN' ? row.qty : -row.qty;
+      batches.set(key, current);
     }
 
     const result: Allocation[] = [];
 
-    for (const [productId, qty] of need) {
-      const stocked = [...batches.values()].filter(
-        (b) => b.product_id === productId && b.balance > 0,
-      );
-      const usable = stocked
-        .filter((b) => b.expired >= refDate)
-        .sort(
-          (a, b) =>
-            a.expired.getTime() - b.expired.getTime() ||
-            a.batch.localeCompare(b.batch, undefined, { numeric: true }),
-        );
+    for (const requestedBatch of requested) {
+      const key = `${requestedBatch.product_id}|${requestedBatch.batch}`;
+      const stocked = batches.get(key);
 
-      const available = usable.reduce((s, b) => s + b.balance, 0);
-      if (available < qty) {
-        const expiredQty = stocked
-          .filter((b) => b.expired < refDate)
-          .reduce((s, b) => s + b.balance, 0);
-        const product = await tx.product.findUnique({
-          where: { id: productId },
-          select: { name: true },
-        });
+      const product = await tx.product.findUnique({
+        where: { id: requestedBatch.product_id },
+        select: { name: true },
+      });
+
+      const productName = product?.name ?? `produk ${requestedBatch.product_id}`;
+
+      if (!stocked) {
         throw new BadRequestException(
-          `Stok tidak cukup untuk ${product?.name ?? `produk ${productId}`} ` +
-            `(tersedia ${available}, diminta ${qty})` +
-            (expiredQty > 0
-              ? `. ${expiredQty} lainnya sudah kedaluwarsa dan tidak bisa dipakai`
-              : ''),
+          `Batch ${requestedBatch.batch} untuk ${productName} tidak ditemukan di gudang yang dipilih`,
         );
       }
 
-      let left = qty;
-      for (const b of usable) {
-        if (left <= 0) break;
-        const take = Math.min(left, b.balance);
-        result.push({
-          product_id: productId,
-          batch: b.batch,
-          qty: take,
-          expired_date: b.expired,
-        });
-        left -= take;
+      if (stocked.expired < refDate) {
+        throw new BadRequestException(
+          `Batch ${requestedBatch.batch} untuk ${productName} sudah kedaluwarsa`,
+        );
       }
+
+      if (stocked.balance <= 0) {
+        throw new BadRequestException(
+          `Stok batch ${requestedBatch.batch} untuk ${productName} kosong`,
+        );
+      }
+
+      if (stocked.balance < requestedBatch.qty) {
+        throw new BadRequestException(
+          `Stok batch ${requestedBatch.batch} untuk ${productName} tidak cukup (tersedia ${stocked.balance}, diminta ${requestedBatch.qty})`,
+        );
+      }
+
+      result.push({
+        product_id: requestedBatch.product_id,
+        batch: requestedBatch.batch,
+        qty: requestedBatch.qty,
+        expired_date: stocked.expired,
+      });
     }
 
     return result;
@@ -366,8 +431,11 @@ export class ProductOutsService {
 
   /**
    * Gudang membatalkan pengeluaran (setelah dihubungi supervisor):
-   * stok kembali, stok sales berkurang, kasbon produk kembali Draft,
-   * plan kembali Disetujui.
+   * - Stok gudang dipulihkan.
+   * - Stok sales dikurangi.
+   * - Kasbon Barang kembali menjadi ACC.
+   * - Plan kembali Disetujui jika tidak ada Product Out lain.
+   *
    * Ditolak kalau plan sudah punya invoice atau sudah Komplit.
    */
   async remove(id: number) {
@@ -383,6 +451,7 @@ export class ProductOutsService {
               where: { id: current.sales_kanvas_plan_id },
               select: { status: true },
             });
+
             if (plan?.status === 'KOMPLIT') {
               throw new BadRequestException(
                 'Product Out tidak dapat dihapus karena plan sudah Komplit',
@@ -390,8 +459,11 @@ export class ProductOutsService {
             }
 
             const invoices = await tx.invoiceOutlet.count({
-              where: { sales_kanvas_plan_id: current.sales_kanvas_plan_id },
+              where: {
+                sales_kanvas_plan_id: current.sales_kanvas_plan_id,
+              },
             });
+
             if (invoices > 0) {
               throw new BadRequestException(
                 'Product Out tidak dapat dihapus karena plan sudah punya invoice penjualan',
@@ -408,37 +480,46 @@ export class ProductOutsService {
               where: { product_out_id: id },
               select: { product_id: true, batch: true, qty: true },
             });
-            for (const d of outDetails) {
+
+            for (const detail of outDetails) {
               await this.stockCore.subSales(
                 tx,
                 current.sales_kanvas_plan_id,
-                d.product_id,
-                d.batch as string,
-                d.qty,
+                detail.product_id,
+                detail.batch as string,
+                detail.qty,
               );
             }
           }
 
           await tx.batchMutation.deleteMany({
-            where: { productOutDetail: { product_out_id: id } },
+            where: {
+              productOutDetail: { product_out_id: id },
+            },
           });
 
-          const removed = await tx.productOut.delete({ where: { id } });
+          const removed = await tx.productOut.delete({
+            where: { id },
+          });
 
+          // Setelah Product Out dibatalkan, Kasbon kembali ke ACC.
           if (current.sales_kanvas_kasbon_product_id) {
             await tx.salesKanvasKasbonProduct.updateMany({
               where: {
                 id: current.sales_kanvas_kasbon_product_id,
                 status: 'ONLOADING',
               },
-              data: { status: 'DRAFT' },
+              data: { status: 'ACC' },
             });
           }
 
           if (current.sales_kanvas_plan_id) {
             const others = await tx.productOut.count({
-              where: { sales_kanvas_plan_id: current.sales_kanvas_plan_id },
+              where: {
+                sales_kanvas_plan_id: current.sales_kanvas_plan_id,
+              },
             });
+
             if (others === 0) {
               await tx.salesKanvasPlan.updateMany({
                 where: {
@@ -476,10 +557,13 @@ export class ProductOutsService {
       switch (error.code) {
         case 'P2002':
           throw new BadRequestException('Transaction number already exists');
+
         case 'P2003':
           throw new BadRequestException('Invalid reference');
+
         case 'P2025':
           throw new NotFoundException(`Product out ${id ?? ''} not found`);
+
         case 'P2034':
           throw new ConflictException(
             'Terjadi bentrok dengan transaksi lain, silakan coba lagi',

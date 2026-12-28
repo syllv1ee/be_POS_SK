@@ -68,6 +68,7 @@ model Employee {
   salesKanvasKasbonOperationals SalesKanvasKasbonOperational[]
   salesKanvasKasbonProducts     SalesKanvasKasbonProduct[]
   salesKanvasPlans              SalesKanvasPlan[]
+  salesKanvasPlanPersonils      SalesKanvasPlanPersonil[]
   user                          User?
 
   @@map("karyawan")
@@ -171,26 +172,28 @@ model Warehouse {
 }
 
 model SalesKanvasPlan {
-  id                 Int                            @id @default(autoincrement())
-  plan_no            String                         @unique @map("no_rencana")
-  employee_id        Int                            @map("id_karyawan")
-  vehicle_id         Int?                           @map("id_kendaraan")
-  market_area_id     Int?                           @map("id_wilayah_kanvas")
-  departure_date     DateTime                       @map("tgl_berangkat") @db.Date
-  return_date        DateTime?                      @map("tgl_pulang") @db.Date
-  status             SalesKanvasPlanStatus          @default(DRAFT)
-  cancelled_at       DateTime?                      @map("tgl_dibatalkan")
-  outlets            SalesKanvasPlanOutlet[]
-  invoiceOutlets     InvoiceOutlet[]
-  kasbonOperationals SalesKanvasKasbonOperational[]
-  kasbonProducts     SalesKanvasKasbonProduct[]
-  batchMutations     BatchMutation[]
-  productIn          ProductIn[]
-  productOut         ProductOut[]
-  salesStocks        SalesStock[]
-  employee           Employee                       @relation(fields: [employee_id], references: [id])
-  vehicle            Vehicle?                       @relation(fields: [vehicle_id], references: [id])
-  marketArea         MarketArea?                    @relation(fields: [market_area_id], references: [id])
+  id                  Int                            @id @default(autoincrement())
+  plan_no             String                         @unique @map("no_rencana")
+  employee_id         Int                            @map("id_karyawan")
+  vehicle_id          Int?                           @map("id_kendaraan")
+  market_area_id      Int?                           @map("id_wilayah_kanvas")
+  departure_date      DateTime                       @map("tgl_berangkat") @db.Date
+  return_date         DateTime?                      @map("tgl_pulang") @db.Date
+  status              SalesKanvasPlanStatus          @default(DRAFT)
+  cancelled_at        DateTime?                      @map("tgl_dibatalkan")
+  idempotency_key     String?                        @unique @map("idempotency_key")
+  outlets             SalesKanvasPlanOutlet[]
+  invoiceOutlets      InvoiceOutlet[]
+  kasbonOperationals  SalesKanvasKasbonOperational[]
+  kasbonProducts      SalesKanvasKasbonProduct[]
+  batchMutations      BatchMutation[]
+  productIn           ProductIn[]
+  productOut          ProductOut[]
+  salesStocks         SalesStock[]
+  salesKanvasPersonil SalesKanvasPlanPersonil[]
+  employee            Employee                       @relation(fields: [employee_id], references: [id])
+  vehicle             Vehicle?                       @relation(fields: [vehicle_id], references: [id])
+  marketArea          MarketArea?                    @relation(fields: [market_area_id], references: [id])
 
   @@map("rencana_kanvas")
 }
@@ -203,6 +206,21 @@ model SalesKanvasPlanOutlet {
   salesKanvasPlan      SalesKanvasPlan @relation(fields: [sales_kanvas_plan_id], references: [id], onDelete: Cascade)
 
   @@map("detail_rencana_kanvas")
+}
+
+model SalesKanvasPlanPersonil {
+  id                   Int             @id @default(autoincrement())
+  sales_kanvas_plan_id Int
+  employee_id          Int
+  position             String
+  created_at           DateTime        @default(now())
+  updated_at           DateTime?
+  user_id              Int
+  ip                   String
+  salesKanvasPlan      SalesKanvasPlan @relation(fields: [sales_kanvas_plan_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+  employee             Employee        @relation(fields: [employee_id], references: [id], onDelete: Restrict, onUpdate: Cascade)
+
+  @@map("ts_sales_kanvas_personil")
 }
 
 model SalesKanvasKasbonProduct {
@@ -349,6 +367,7 @@ model BatchMutation {
 model InvoiceOutlet {
   id                   Int                    @id @default(autoincrement())
   invoice_no           String                 @unique @map("no_invoice")
+  idempotency_key      String?                @unique @map("idempotency_key")
   date                 DateTime               @map("tanggal") @db.Date
   outlet_id            Int                    @map("id_outlet")
   sales_kanvas_plan_id Int?                   @map("id_rencana_kanvas")
@@ -489,6 +508,7 @@ enum KasbonStatus {
   ONLOADING
   BATAL
   ACC
+  REVISI
 }
 
 enum SalesKanvasPlanStatus {
