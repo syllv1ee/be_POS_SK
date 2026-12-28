@@ -6,8 +6,6 @@ const detailSchema = z
     product_id: z.number().int().positive(),
     batch: z.string().min(1).optional(),
     qty: z.number().int().positive(),
-    // Bila kosong, harga diambil dari product-prices sesuai tipe harga outlet.
-    price: z.number().min(0).optional(),
   })
   .strict();
 
